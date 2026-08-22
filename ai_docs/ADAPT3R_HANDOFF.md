@@ -34,7 +34,7 @@ Additional shape facts:
   (a separate xyzrgb variant) currently LEADS everything at 0.0793 — so colour
   information itself is useful; colour *through the frozen-DINO path* was not.
 
-## 2. What is in this drop (all NVS-free, all committed here)
+## 2. What is in this drop (all committed here)
 
 | file | role |
 |---|---|
