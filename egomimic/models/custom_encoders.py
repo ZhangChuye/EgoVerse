@@ -34,10 +34,14 @@ Register your encoder in the model YAML:
         # ... your kwargs
 """
 
+import importlib.util
+import os
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
-from egomimic.models.hpt_nets import PolicyStem
+from egomimic.models.hpt_nets import ConvNeck, PolicyStem
 
 
 class MyEncoder(PolicyStem):
@@ -68,3 +72,168 @@ class MyEncoder(PolicyStem):
         feat = feat.flatten(2).transpose(1, 2)        # (B*, h*w, C) = tokens
         feat = feat.reshape(B, -1, feat.shape[-1])    # unfold T,N into tokens
         return self.proj(feat)                        # (B, M, output_dim)
+
+
+# Default NVS-3D asset directory (overridable via the NVS3D_DIR env var). The
+# directory must contain BOTH `model.py` (architecture) and the `.pt` weights.
+_NVS3D_DIR = os.environ.get(
+    "NVS3D_DIR", "/storage/project/r-agarg35-0/shared/3dlfv/checkpoints"
+)
+
+
+def _load_nvs3d_module(asset_dir: str):
+    """Import the NVS-3D `model.py` living next to the weights file.
+
+    We deliberately avoid `sys.path.insert + import model`: a bare module named
+    `model` is too collision-prone inside a large codebase. The module is
+    registered in sys.modules so repeated instantiation reuses it.
+    """
+    import sys
+
+    if "nvs3d_model" in sys.modules:
+        return sys.modules["nvs3d_model"]
+    spec = importlib.util.spec_from_file_location(
+        "nvs3d_model", os.path.join(asset_dir, "model.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["nvs3d_model"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class NVS3DEncoder(PolicyStem):
+    """Frozen NVS-3D (multiview 3D-aware ViT) + trainable projection head.
+
+    Projection head options:
+      * conv_neck_blocks=0 (default): a single Linear(model_dim -> output_dim),
+        ~0.26M trainable params. This is the "linear probe" regime.
+      * conv_neck_blocks=9: hpt_nets.ConvNeck — 1x1 conv + 9 residual BasicBlocks
+        on the px*py token grid (~10.9M trainable at model_dim=1024/output 256),
+        matching the >=10M vision-path capacity floor established by the
+        hd_d3conv study (ai_docs/rgb_policy_structure_d3conv.md §3). Replaces
+        the linear projection, same as the DINOv2 wrapper's conv_neck path.
+
+    Satisfies the contract at the top of this file: consumes ImageNet-normalized
+    [B, T, N, 3, H, W] and returns [B, M, output_dim] with M = T*N*px*py patch
+    tokens (256/image at the default 16x16 grid).
+
+    Implementation notes (each one is load-bearing):
+      * The NVS-3D `Model._extract` applies ImageNet normalization INTERNALLY and
+        expects [0, 1] input, but this pipeline normalizes upstream (train/
+        eval_image_augs). We therefore INVERT the upstream normalization before
+        calling the model to avoid double normalization.
+      * The model requires H = W = px*16 (256 by default); RBY1 aria frames are
+        224x224, so we bilinearly resize.
+      * The backbone's rotary position embeddings misbehave in bf16 (NaNs; same
+        finding as the imitation-repo integration of this model), and the trainer
+        default is `precision: bf16`. We disable autocast and run the backbone in
+        float32; only the tiny projection sees autocast.
+      * All NVS-3D weights (including the DINOv3 featurizer) come from the .pt
+        checkpoint — no HuggingFace download at init. timm just needs to be new
+        enough to know the `vit_base_patch16_dinov3` architecture.
+    """
+
+    def __init__(
+        self,
+        output_dim: int = 256,
+        checkpoint_path: str = os.path.join(_NVS3D_DIR, "0981at.pt"),
+        px: int = 16,
+        py: int = 16,
+        freeze_backbone: bool = True,
+        conv_neck_blocks: int = 0,
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        # If the configured checkpoint path doesn't exist (e.g. running on a
+        # different machine), fall back to NVS3D_DIR/<filename>. This lets a
+        # collaborator serve a trained ckpt by setting one env var, without
+        # editing the hparams pickled inside the Lightning checkpoint.
+        if not os.path.isfile(checkpoint_path):
+            fallback = os.path.join(_NVS3D_DIR, os.path.basename(checkpoint_path))
+            if os.path.isfile(fallback):
+                print(
+                    f"[NVS3DEncoder] checkpoint_path {checkpoint_path} not found; "
+                    f"using {fallback} (from NVS3D_DIR)"
+                )
+                checkpoint_path = fallback
+        asset_dir = os.path.dirname(checkpoint_path)
+        nvs3d = _load_nvs3d_module(asset_dir)
+        self.net = nvs3d.load_full(checkpoint_path, px=px, py=py, device="cpu")
+        self.img_size = px * 16
+
+        self.freeze_backbone = freeze_backbone
+        if freeze_backbone:
+            for p in self.net.parameters():
+                p.requires_grad = False
+            self.net.eval()
+
+        model_dim = self.net.backbone.norm.weight.shape[0]
+        if conv_neck_blocks > 0:
+            # ConvNeck REPLACES the linear projection (mirrors hpt_nets.DINOv2).
+            # It needs a square token grid, which we get per-view (px == py).
+            assert px == py, "ConvNeck path requires a square patch grid (px == py)"
+            self.conv_neck = ConvNeck(model_dim, output_dim, conv_neck_blocks)
+            self.proj = None
+        else:
+            self.conv_neck = None
+            self.proj = nn.Linear(model_dim, output_dim)
+        self.out_dim = output_dim
+
+        # ImageNet stats used by train/eval_image_augs upstream; needed to map
+        # the input back to [0, 1] for the model's own internal normalization.
+        self.register_buffer(
+            "_inv_mu", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        )
+        self.register_buffer(
+            "_inv_sg", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+        )
+
+        head = self.conv_neck if self.conv_neck is not None else self.proj
+        head_name = f"ConvNeck-{conv_neck_blocks}" if self.conv_neck is not None else "linear proj"
+        n_total = sum(p.numel() for p in self.net.parameters())
+        n_train = sum(p.numel() for p in head.parameters())
+        print(
+            f"[NVS3DEncoder] loaded {checkpoint_path}: model_dim={model_dim}, "
+            f"{n_total:,} frozen backbone params, {n_train:,} trainable {head_name} params, "
+            f"{px * py} tokens/image at {self.img_size}x{self.img_size}"
+        )
+
+    def train(self, mode: bool = True):
+        # Lightning calls .train() every epoch; keep the frozen backbone in eval
+        # so e.g. attention dropout stays off (same pattern as hpt_nets.DINOv2).
+        super().train(mode)
+        if self.freeze_backbone:
+            self.net.eval()
+        return self
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """[B, T, N, 3, H, W] (ImageNet-normalized) -> [B, T*N*px*py, output_dim]."""
+        B, *_, H, W = x.shape
+        x = x.reshape(B, -1, 3, H, W)  # (B, K, 3, H, W): T*N views for NVS-3D
+        K = x.shape[1]
+
+        x = x.reshape(B * K, 3, H, W).float()
+        x = x * self._inv_sg + self._inv_mu       # undo upstream ImageNet norm
+        x = x.clamp_(0.0, 1.0)
+        if H != self.img_size or W != self.img_size:
+            x = F.interpolate(
+                x, size=(self.img_size, self.img_size),
+                mode="bilinear", align_corners=False,
+            )
+        x = x.reshape(B, K, 3, self.img_size, self.img_size)
+
+        backbone_grad = torch.is_grad_enabled() and not self.freeze_backbone
+        with torch.set_grad_enabled(backbone_grad):
+            # Force fp32: rotary embeddings NaN under bf16 autocast.
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                feat = self.net(x)                # (B, K*px*py, model_dim)
+
+        if self.conv_neck is not None:
+            # ConvNeck wants one square grid at a time; fold views into batch.
+            P = self.img_size // 16 * (self.img_size // 16)  # px*py tokens/view
+            D = feat.shape[-1]
+            feat = feat.reshape(B * K, P, D)
+            feat = self.conv_neck(feat)           # (B*K, P, output_dim)
+            return feat.reshape(B, K * P, -1)     # (B, M, output_dim)
+
+        return self.proj(feat)                    # (B, M, output_dim)

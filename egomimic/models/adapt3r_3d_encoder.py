@@ -438,6 +438,17 @@ class Adapt3R3DEncoder(nn.Module):
         finetune_backbone: If False (default), backbone params are frozen.
         dummy_depth: If set, replaces the depth channel with this constant
             (metres). Useful for verifying integration on RGB-only datasets.
+        mask_invalid_depth: If True, pixels with depth <= ``valid_depth_min``
+            (stereo holes are stored as 0) are excluded from the attention
+            pooling via an attention mask, and their XYZ is zeroed before the
+            NeRF embedding. This is the validity-mask mechanism from the
+            original Adapt3R (and HoMMI) that the initial port omitted: without
+            it, every depth hole becomes a phantom 3D point at the camera
+            position that the pooling attends to like a real point. Default
+            False so existing checkpoints restore and run bit-identically.
+        valid_depth_min: Validity threshold in metres (default 0.1, matching
+            HoMMI's ``depth_range`` lower bound). Only used when
+            ``mask_invalid_depth=True``.
     """
 
     def __init__(
@@ -468,6 +479,9 @@ class Adapt3R3DEncoder(nn.Module):
         pose_jitter_m: float = 0.0,     # random small translation applied to E
         depth_scale_jitter: float = 0.0,  # multiplicative, e.g. 0.05 = +/-5%
         depth_noise_std_m: float = 0.0,   # additive Gaussian noise, metres
+        # ----- Invalid-depth masking (Adapt3R/HoMMI parity; see class docstring) -----
+        mask_invalid_depth: bool = False,
+        valid_depth_min: float = 0.1,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -554,6 +568,8 @@ class Adapt3R3DEncoder(nn.Module):
         self.pose_jitter_m = pose_jitter_m
         self.depth_scale_jitter = depth_scale_jitter
         self.depth_noise_std_m = depth_noise_std_m
+        self.mask_invalid_depth = mask_invalid_depth
+        self.valid_depth_min = valid_depth_min
 
     # ------------------------------------------------------------------
     # Param-group helper for low-LR backbone fine-tuning
@@ -722,6 +738,22 @@ class Adapt3R3DEncoder(nn.Module):
         pcd_ds = F.interpolate(pcd_chw.float(), size=(h, w), mode="nearest")
         pcd = einops.rearrange(pcd_ds, "b c h w -> b (h w) c")    # [BN, h*w, 3]
 
+        # ----- Step 2b: validity mask for depth holes (0 = invalid) -----
+        # getattr defaults: checkpoints pickled before this feature restore
+        # without the attributes and keep the previous (unmasked) behaviour.
+        valid_grid: Optional[torch.Tensor] = None
+        if getattr(self, "mask_invalid_depth", False):
+            thr = getattr(self, "valid_depth_min", 0.1)
+            valid_full = (depth_flat > thr).to(pcd.dtype)         # [BN, 1, H, W]
+            # Same nearest-interpolation grid as pcd_ds above, so each token's
+            # validity bit refers to the SAME source pixel whose XYZ it carries.
+            valid_ds = F.interpolate(valid_full, size=(h, w), mode="nearest")
+            valid_grid = valid_ds.reshape(B * N_frames, h * w) > 0.5   # [BN, h*w] bool
+            # Zero invalid XYZ: the NeRF embedding of holes becomes a constant
+            # and FPS can't chase phantom coordinates (mirrors Adapt3R/HoMMI,
+            # which multiply the cloud by the mask before downsampling).
+            pcd = pcd * valid_grid.unsqueeze(-1).to(pcd.dtype)
+
         # ----- Step 3: FPS -----
         n_spatial = pcd.shape[1]
         n_sample = self.num_points
@@ -737,6 +769,17 @@ class Adapt3R3DEncoder(nn.Module):
         idx_exp = fps_idx.unsqueeze(-1)
         pcd_fps = torch.gather(pcd, 1, idx_exp.expand(-1, -1, 3))
         feat_fps = torch.gather(feat, 1, idx_exp.expand(-1, -1, feat.shape[-1]))
+
+        mask_fps: Optional[torch.Tensor] = None
+        if valid_grid is not None:
+            mask_fps = torch.gather(valid_grid, 1, fps_idx)       # [BN, n_sample] bool
+            # Guard: a frame with ZERO valid depth pixels would make every
+            # attention logit -inf -> NaN softmax. Fall back to attending over
+            # all points for those rows (equivalent to the unmasked behaviour).
+            all_invalid = ~mask_fps.any(dim=1)
+            if all_invalid.any():
+                mask_fps = mask_fps.clone()
+                mask_fps[all_invalid] = True
 
         # ----- Step 4: per-point feature assembly -----
         parts: List[torch.Tensor] = []
@@ -754,12 +797,13 @@ class Adapt3R3DEncoder(nn.Module):
             parts.append(rgb_fps)
         cat_cloud = torch.cat(parts, dim=-1)               # [BN, n_sample, pc_in_dim]
 
-        # ----- Step 5: attention pooling -----
+        # ----- Step 5: attention pooling (masked when mask_invalid_depth) -----
         cat_cloud = cat_cloud.unsqueeze(1)                 # [BN, 1, n_sample, pc_in_dim]
+        attn_mask = mask_fps.unsqueeze(1) if mask_fps is not None else None  # [BN, 1, n_sample]
         if return_internals:
-            tokens, attn = self.attention_extractor(cat_cloud, return_attn=True)
+            tokens, attn = self.attention_extractor(cat_cloud, mask=attn_mask, return_attn=True)
         else:
-            tokens = self.attention_extractor(cat_cloud)
+            tokens = self.attention_extractor(cat_cloud, mask=attn_mask)
             attn = None
 
         token = tokens.squeeze(1).reshape(B, N_frames, self.output_dim)
@@ -775,6 +819,7 @@ class Adapt3R3DEncoder(nn.Module):
             "pcd_fps": pcd_fps.reshape(B, N_frames, n_sample, 3),               # [B, N_frames, N, 3]
             "feat_fps": feat_fps.reshape(B, N_frames, n_sample, -1),            # [B, N_frames, N, hidden_dim]
             "fps_idx": fps_idx.reshape(B, N_frames, n_sample),                  # [B, N_frames, N]
+            "mask_fps": mask_fps.reshape(B, N_frames, n_sample) if mask_fps is not None else None,
             "attn": attn.reshape(B, N_frames, *attn.shape[2:]) if attn is not None else None,
         }
         return token, internals
